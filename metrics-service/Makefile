@@ -1,6 +1,6 @@
 
-VERSION=v0.5
-REGISTRY=registry.mckeownlab.diy
+VERSION=v0.7
+REGISTRY=gitea.mckeownlab.diy/gitea
 
 prometheus-docker:
 	@ docker build -f Promdocker -t ${REGISTRY}/prometheus-proxy:${VERSION} .
