@@ -43,7 +43,7 @@ type WindRainMeasurement struct {
 	MessageType   int     `json:"message_type"`
 }
 
-func NewMQTTClient(conf MQTTConfig) (mqtt.Client, error) {
+func NewMQTTClient(conf MQTTConfig, topic string, handler mqtt.MessageHandler) (mqtt.Client, error) {
 	opts := mqtt.NewClientOptions()
 	opts.AddBroker(fmt.Sprintf("tcp://%s", conf.MQTTServer))
 	opts.SetClientID(conf.ClientID)
@@ -56,7 +56,7 @@ func NewMQTTClient(conf MQTTConfig) (mqtt.Client, error) {
 	}
 
 	opts.SetDefaultPublishHandler(messagePubHandler)
-	opts.OnConnect = connectHandler
+	opts.OnConnect = connectHandler(topic, handler)
 	opts.OnConnectionLost = connectLostHandler
 	client := mqtt.NewClient(opts)
 
@@ -81,17 +81,22 @@ func messagePubHandler(client mqtt.Client, msg mqtt.Message) {
 */
 
 type CurrentConditions struct {
-	Timestamp     string  `json:"time"`
-	Temp          float32 `json:"temperature_F"`
-	Humidity      float32 `json:"humidity"`
-	Battery       int     `json:"battery_ok"`
-	WindSpeed     float32 `json:"wind_avg_km_h"`
-	WindDirection float32 `json:"wind_dir_deg"`
-	RainInches    float32 `json:"rain_in"`
+	Timestamp     time.Time `json:"time" gorm:"index"`
+	Temp          float32   `json:"temperature_F"`
+	Humidity      float32   `json:"humidity"`
+	Battery       int       `json:"battery_ok"`
+	WindSpeed     float32   `json:"wind_avg_km_h"`
+	WindDirection float32   `json:"wind_dir_deg"`
+	RainInches    float32   `json:"rain_in"`
 }
 
-func connectHandler(client mqtt.Client) {
-	log.Println("Connected")
+func connectHandler(topic string, handler mqtt.MessageHandler) func(mqtt.Client) {
+	return func(client mqtt.Client) {
+		log.Println("Connected")
+		token := client.Subscribe(topic, 1, handler)
+		token.Wait()
+		log.Printf("Subscribed to topic: %s", topic)
+	}
 }
 
 func connectAttemptHandler(broker *url.URL, tlsCfg *tls.Config) *tls.Config {
@@ -101,4 +106,14 @@ func connectAttemptHandler(broker *url.URL, tlsCfg *tls.Config) *tls.Config {
 
 func connectLostHandler(client mqtt.Client, err error) {
 	log.Printf("Connect lost: %v", err)
+}
+
+func ParseMessageTime(timestamp string, tz *time.Location) (*time.Time, error) {
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", timestamp, tz)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return &t, nil
 }

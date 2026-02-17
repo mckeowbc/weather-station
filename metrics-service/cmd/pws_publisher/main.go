@@ -191,6 +191,7 @@ outerloop:
 			}
 
 		case <-timer:
+			timer = time.After(time.Second * 60)
 			d := time.Since(*data.Timestamp)
 
 			if d.Minutes() > 5 {
@@ -210,7 +211,6 @@ outerloop:
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
 			log.Printf("%d %s", resp.StatusCode, body)
-			timer = time.After(time.Second * 60)
 		case <-sigChan:
 			break outerloop
 		}
