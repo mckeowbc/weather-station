@@ -6,22 +6,33 @@ metadata:
 data:
   MQTT_TOPIC: rtl_433/+/events
 ---
-apiVersion: v1
-kind: Pod
+apiVersion: apps/v1
+kind: Deployment
 metadata:
   name: weather-metrics
   namespace: weather-metrics
   labels:
     app: weather-metrics
 spec:
-  containers:
-  - name: weather-metrics
-    image: registry.mckeownlab.diy/prometheus-proxy:v0.2
-    ports:
-    - containerPort: 8080
-    envFrom:
-    - configMapRef:
-        name: metrics-config
+  replicas: 1
+  selector:
+    matchLabels:
+      app: weather-metrics
+  template:
+    metadata:
+      labels:
+        app: weather-metrics
+    spec:
+      imagePullSecrets:
+      - name: docker-pull
+      containers:
+      - name: weather-metrics
+        image: gitea.mckeownlab.diy/gitea/prometheus-proxy:v0.7
+        ports:
+        - containerPort: 8080
+        envFrom:
+        - configMapRef:
+            name: metrics-config
 ---
 apiVersion: v1
 kind: Service
