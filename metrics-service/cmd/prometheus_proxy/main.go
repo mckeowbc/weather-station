@@ -4,16 +4,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"syscall"
+	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/kelseyhightower/envconfig"
 	weathermetrics "github.com/mckeowbc/weather-metrics"
 )
+
+type Metric struct {
+	Value string
+	Type  string
+}
 
 func weatherPubHandler(app *App) mqtt.MessageHandler {
 	return func(client mqtt.Client, msg mqtt.Message) {
@@ -59,39 +67,74 @@ func logger(next func(http.ResponseWriter, *http.Request)) func(http.ResponseWri
 
 type App struct {
 	M                 *sync.Mutex
-	currentConditions weathermetrics.CurrentConditions
+	currentConditions map[string]Metric
+	LastUpdate        time.Time
+	TZ                *time.Location
 }
 
-func NewApp() *App {
+func NewApp(tz string) *App {
 	var mutex sync.Mutex
-	app := App{M: &mutex}
+
+	l, err := time.LoadLocation(tz)
+
+	if err != nil {
+		panic(err)
+	}
+
+	app := App{
+		M:                 &mutex,
+		currentConditions: make(map[string]Metric),
+		TZ:                l,
+		LastUpdate:        time.Unix(0, 0),
+	}
 
 	return &app
 }
 
 func (app *App) SetTempHumidityConditions(measurement weathermetrics.TempHumidityMeasurement) {
 	app.M.Lock()
-	app.currentConditions.Timestamp = measurement.Timestamp
-	app.currentConditions.Temp = measurement.Temp
-	app.currentConditions.Humidity = measurement.Humidity
-	app.currentConditions.Battery = measurement.Battery
-	app.M.Unlock()
+	defer app.M.Unlock()
+	timestamp, err := weathermetrics.ParseMessageTime(measurement.Timestamp, app.TZ)
 
+	if err != nil {
+		log.Println("ERROR: Could not parse date: %s", err)
+		return
+	}
+
+	app.LastUpdate = *timestamp
+
+	app.currentConditions["timestamp"] = Metric{Value: fmt.Sprintf("%d", timestamp.Unix()), Type: "gauge"}
+	app.currentConditions["temperature"] = Metric{Value: fmt.Sprintf("%0.2f", measurement.Temp), Type: "gauge"}
+	app.currentConditions["humidity"] = Metric{Value: fmt.Sprintf("%0.2f", measurement.Humidity), Type: "gauge"}
+	app.currentConditions["battery"] = Metric{Value: fmt.Sprintf("%d", measurement.Battery), Type: "gauge"}
 }
 
 func (app *App) SetWindRainConditions(measurement weathermetrics.WindRainMeasurement) {
 	app.M.Lock()
-	app.currentConditions.Timestamp = measurement.Timestamp
-	app.currentConditions.Battery = measurement.Battery
-	app.currentConditions.WindDirection = measurement.WindDirection
-	app.currentConditions.WindSpeed = measurement.WindSpeed
-	app.currentConditions.RainInches = measurement.RainInches
-	app.M.Unlock()
+	defer app.M.Unlock()
+	timestamp, err := weathermetrics.ParseMessageTime(measurement.Timestamp, app.TZ)
+
+	if err != nil {
+		log.Println("ERROR: Could not parse date: %s", err)
+		return
+	}
+
+	app.LastUpdate = *timestamp
+
+	app.currentConditions["timestamp"] = Metric{Value: fmt.Sprintf("%d", timestamp.Unix()), Type: "gauge"}
+	app.currentConditions["battery"] = Metric{Value: fmt.Sprintf("%d", measurement.Battery), Type: "gauge"}
+	app.currentConditions["wind_direction"] = Metric{Value: fmt.Sprintf("%0.2f", measurement.WindDirection), Type: "gauge"}
+	app.currentConditions["wind_speed"] = Metric{Value: fmt.Sprintf("%0.2f", measurement.WindSpeed), Type: "gauge"}
+	app.currentConditions["rain_in"] = Metric{Value: fmt.Sprintf("%0.2f", measurement.RainInches), Type: "gauge"}
 }
 
-func (app *App) GetCurrentConditions() weathermetrics.CurrentConditions {
+func (app *App) GetCurrentConditions() map[string]Metric {
 	app.M.Lock()
-	m := app.currentConditions
+	m := make(map[string]Metric)
+
+	for key, value := range app.currentConditions {
+		m[key] = value
+	}
 	app.M.Unlock()
 
 	return m
@@ -101,17 +144,15 @@ func (app *App) MetricsHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
 	currentConditions := app.GetCurrentConditions()
-	fmt.Fprintf(w, "temperature %f\n"+
-		"humidity %f\n"+
-		"rain_in %f\n"+
-		"wind_direction %f\n"+
-		"wind_speed %f\n",
-		currentConditions.Temp,
-		currentConditions.Humidity,
-		currentConditions.RainInches,
-		currentConditions.WindDirection,
-		currentConditions.WindSpeed,
-	)
+
+	delay := time.Since(app.LastUpdate)
+
+	if delay.Minutes() < 2 {
+		for _, key := range slices.Sorted(maps.Keys(currentConditions)) {
+			value := currentConditions[key]
+			fmt.Fprintf(w, "# TYPE %s %s\n%s %s\n", key, value.Type, key, value.Value)
+		}
+	}
 }
 
 func main() {
@@ -125,19 +166,15 @@ func main() {
 		log.Fatal("Error: Must specify both username and password")
 	}
 
-	client, _ := weathermetrics.NewMQTTClient(conf)
-
-	app := NewApp()
+	app := NewApp("America/New_York")
 
 	log.Printf("Connecting to %s", fmt.Sprintf("tcp://%s", conf.MQTTServer))
+	client, _ := weathermetrics.NewMQTTClient(conf, conf.Topic, weatherPubHandler(app))
 
 	if token := client.Connect(); token.Wait() && token.Error() != nil {
 		panic(token.Error())
 	}
-
-	if len(conf.Topic) > 0 {
-		sub(client, conf.Topic, weatherPubHandler(app))
-	}
+	defer client.Disconnect(250)
 
 	http.HandleFunc("/metrics", logger(app.MetricsHandler))
 
@@ -153,15 +190,5 @@ func main() {
 	// Unsubscribe and disconnect
 	fmt.Println("Unsubscribing and disconnecting...")
 
-	if len(conf.Topic) > 0 {
-		client.Unsubscribe(conf.Topic)
-	}
-	client.Disconnect(250)
-
-}
-
-func sub(client mqtt.Client, topic string, handler mqtt.MessageHandler) {
-	token := client.Subscribe(topic, 1, handler)
-	token.Wait()
-	log.Printf("Subscribed to topic: %s", topic)
+	client.Unsubscribe(conf.Topic)
 }
